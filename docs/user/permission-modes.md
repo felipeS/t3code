@@ -13,6 +13,22 @@ Configure the default for new threads in **Settings → Threads → New threads 
 
 Permission modes never stop an agent from asking clarifying questions. Subagent approval requests appear in the parent conversation with the subagent's name so you can approve without switching threads.
 
+## Remember specific approvals in Auto
+
+When an eligible request asks in Auto, **Approve and remember in Auto** approves the current request
+and remembers the exact action for future Auto turns in the same project, workspace, and provider
+instance. **Approve** does not remember it. An approval survives a server restart and does not
+apply in other permission modes.
+
+Codex supports eligible simple command approvals. Claude Code supports certain inspection
+commands and plain reads inside the workspace. Native safety denials, network approvals, and
+requests to widen permissions are not remembered. A command with different arguments is a
+different action. Only remember commands you trust to repeat, including if workspace files change.
+
+On the server, each rule is a readable JSON file in `userdata/personal-auto-approvals` under the
+T3 Code home. Delete the file for the rule you want to revoke. Future requests will ask again;
+revoking a rule does not stop work already approved.
+
 ## Git push hooks below Full access
 
 When an agent below **Full access** opens a PR using T3 Code's built-in pull request tool and the push would execute local Git hooks (`pre-push`, `reference-transaction`, or `hook.<name>.command`), T3 Code prompts you every time—naming the branch and hook files/commands—before pushing.

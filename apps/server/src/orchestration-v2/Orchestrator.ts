@@ -12670,6 +12670,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const approvalTurnItem = context.item;
+      if (
+        command.decision === "acceptInAuto" &&
+        (runtimeRequest.responseCapability.type !== "live" ||
+          approvalTurnItem?.type !== "approval_request" ||
+          !approvalTurnItem.options?.some((option) => option.decision === "acceptInAuto"))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This request cannot be remembered in Auto.",
+        });
+      }
       // Adapters forward answer keys verbatim, so a key that names no question is lost silently.
       if (
         runtimeRequest.responseCapability.type === "live" &&

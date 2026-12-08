@@ -12623,6 +12623,127 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
     );
 
+    it.effect("remembers just the selected command in Auto and keeps other requests pending", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.makeTempDirectoryScoped();
+        const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
+        const request = (
+          id: number,
+          command: string,
+          network = false,
+        ): CodexReplay.CodexAppServerReplayEntry[] => [
+          {
+            type: "emit_inbound",
+            label: `approval ${id}`,
+            frame: {
+              id,
+              method: "item/commandExecution/requestApproval",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                startedAtMs: 2,
+                itemId: `approval-${id}`,
+                command,
+                cwd,
+                ...(network
+                  ? { networkApprovalContext: { host: "example.com", protocol: "https" } }
+                  : {}),
+              },
+            },
+          },
+          {
+            type: "expect_outbound",
+            label: `approval ${id}`,
+            frame: { id, result: { decision: "accept" } },
+          },
+        ];
+        const preamble = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }).map(
+          (entry) =>
+            entry.type === "expect_outbound" && entry.label === "turn/start"
+              ? {
+                  ...entry,
+                  frame: {
+                    ...entry.frame,
+                    params: {
+                      ...(entry.frame.params as Record<string, unknown>),
+                      cwd,
+                      approvalPolicy: "on-request",
+                      approvalsReviewer: "auto_review",
+                      sandboxPolicy: { type: "workspaceWrite" },
+                    },
+                  },
+                }
+              : entry,
+        );
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "personal-auto-command",
+            entries: [
+              ...preamble,
+              ...request(0, "pwd"),
+              ...request(1, "pwd"),
+              ...request(2, "pwd -P"),
+              ...request(3, "pwd", true),
+              turnCompleted(nativeTurnId),
+            ],
+          }),
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+              ? Queue.offer(pending, event.runtimeRequest)
+              : Effect.void,
+        );
+        const input = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("personal-auto-attempt"),
+          text: prompt,
+        });
+        yield* harness.runtime.startTurn({
+          ...input,
+          runtimePolicy: { ...input.runtimePolicy, cwd, runtimeMode: "auto" },
+        });
+        const first = yield* Queue.take(pending);
+        assert.ok(
+          approvalItem(harness.events, first)?.options?.some(
+            (option) => option.decision === "acceptInAuto",
+          ),
+        );
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: first.id,
+          decision: "acceptInAuto",
+        });
+        const changed = yield* Queue.take(pending);
+        assert.match(approvalItem(harness.events, changed)?.prompt ?? "", /^pwd -P/);
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: changed.id,
+          decision: "accept",
+        });
+        const network = yield* Queue.take(pending);
+        assert.match(
+          approvalItem(harness.events, network)?.prompt ?? "",
+          /network https example.com/,
+        );
+        assert.equal(approvalItem(harness.events, network)?.options, undefined);
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: network.id,
+          decision: "accept",
+        });
+        yield* harness.firstTerminal;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
     it.effect("shows what an approval grants apart from the reason the model gave", () =>
       Effect.gen(function* () {
         const reason = "Needed to build the project.";

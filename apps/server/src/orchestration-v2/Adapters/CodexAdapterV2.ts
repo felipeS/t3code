@@ -128,6 +128,7 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
+import * as PersonalAutoApprovals from "./PersonalAutoApprovals.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
@@ -755,6 +756,7 @@ function approvalDecisionToLegacyReviewDecision(
     case "acceptForSession":
     case "acceptAlways":
       return "approved_for_session";
+    case "acceptInAuto":
     case "decline":
       return { denied: { rejection: "User declined the request." } };
     case "cancel":
@@ -6686,8 +6688,48 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 decision: "accept",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
             }
+            const policy = context.input.runtimePolicy;
+            const stateDir = adapterOptions.serverConfig.stateDir;
+            const cwd =
+              context.subagent == null &&
+              PersonalAutoApprovals.isUnmodifiedAuto(policy) &&
+              policy.cwd != null &&
+              typeof payload.cwd === "string" &&
+              payload.environmentId == null &&
+              payload.approvalId == null &&
+              (payload.kind === undefined || payload.kind === "command") &&
+              payload.reason == null &&
+              payload.networkApprovalContext == null &&
+              payload.proposedExecpolicyAmendment == null &&
+              (payload.proposedNetworkPolicyAmendments ?? []).length === 0 &&
+              typeof payload.command === "string" &&
+              PersonalAutoApprovals.isPlainCommand(payload.command)
+                ? yield* Effect.promise(() =>
+                    PersonalAutoApprovals.equivalentWorkspace(policy.cwd!, payload.cwd!, stateDir),
+                  )
+                : undefined;
+            const rule: PersonalAutoApprovals.Approval | undefined =
+              cwd === undefined
+                ? undefined
+                : {
+                    provider: "codex",
+                    instance: adapterOptions.instanceId,
+                    project: context.input.appThread.projectId,
+                    cwd,
+                    action: "command",
+                    value: payload.command!,
+                  };
+            if (
+              rule !== undefined &&
+              (yield* Effect.promise(() => PersonalAutoApprovals.has(stateDir, rule)))
+            ) {
+              return {
+                decision: "accept",
+              } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
+            }
+
             const allowance = sessionAllowance(payload.threadId, context);
-            if (allowance.has("command")) {
+            if (policy.runtimeMode !== "auto" && allowance.has("command")) {
               return {
                 decision: "acceptForSession",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
@@ -6701,6 +6743,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               requestKind: "command",
               prompt: codexCommandApprovalPrompt(payload) ?? null,
               reason: payload.reason,
+              ...(rule === undefined ? {} : { options: PersonalAutoApprovals.options }),
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
             yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -6738,7 +6781,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               ),
             );
+            if (resolved === "acceptInAuto") {
+              if (rule === undefined) return { decision: "cancel" } as const;
+              if (!(yield* Effect.promise(() => PersonalAutoApprovals.remember(stateDir, rule)))) {
+                yield* Effect.logWarning("Could not save an Auto approval; it was approved once.");
+              }
+              return { decision: "accept" } as const;
+            }
             if (resolved === "acceptForSession" || resolved === "acceptAlways") {
+              if (policy.runtimeMode === "auto") return { decision: "accept" } as const;
               allowance.add("command");
             }
             return {
@@ -6815,7 +6866,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               allowance.add("file-change");
             }
             return {
-              decision: resolved === "acceptAlways" ? "acceptForSession" : resolved,
+              decision:
+                resolved === "acceptInAuto"
+                  ? "cancel"
+                  : resolved === "acceptAlways"
+                    ? "acceptForSession"
+                    : resolved,
             } satisfies CodexSchema.FileChangeRequestApprovalResponse;
           }).pipe(Effect.orDie),
         );
