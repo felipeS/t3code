@@ -206,6 +206,7 @@ import {
   type CompiledClaudeModelSelection,
 } from "../../claudeModelOptions.ts";
 import * as ServerConfig from "../../config.ts";
+import * as PersonalAutoApprovals from "./PersonalAutoApprovals.ts";
 import { NativeTelemetryClient } from "../../resourceTelemetry/NativeTelemetryClient.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
@@ -6515,6 +6516,7 @@ function claudeProposedPlan(input: unknown): string | null {
 }
 
 export interface ClaudeAdapterV2Options {
+  readonly personalAutoStateDir?: string;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
@@ -14310,8 +14312,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          const liveQuery = yield* Ref.get(queryContext);
           const activePermissionMode =
-            (yield* Ref.get(queryContext))?.permissionMode ?? context.queryPolicy.permissionMode;
+            liveQuery?.permissionMode ?? context.queryPolicy.permissionMode;
           const safetyReason = NodeUtil.stripVTControlCharacters(
             callbackOptions.decisionReason ?? "",
           ).trim();
@@ -14335,6 +14338,60 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const requestKind = providerRequestKindFromClaudeTool(toolName);
           // The user approves the command itself; Claude's title and description only summarize it.
           const command = inputRecordValue(nativeToolInput, "command");
+          const stateDir = adapterOptions.personalAutoStateDir;
+          const policy = context.input.runtimePolicy;
+          const cwd =
+            stateDir !== undefined &&
+            liveQuery?.receivedInit &&
+            liveQuery.openedPermissionMode === "auto" &&
+            activePermissionMode === "auto" &&
+            liveQuery.nativeThreadId === context.nativeThreadId &&
+            PersonalAutoApprovals.isUnmodifiedAuto(policy) &&
+            policy.cwd != null &&
+            callbackOptions.matchedAskRule === undefined &&
+            callbackOptions.suppressAlwaysAllowRule !== true &&
+            safetyReason === ""
+              ? yield* Effect.promise(() =>
+                  PersonalAutoApprovals.equivalentWorkspace(policy.cwd!, policy.cwd!, stateDir),
+                )
+              : undefined;
+          const filePath = inputRecordValue(nativeToolInput, "file_path");
+          const action =
+            cwd !== undefined &&
+            toolName === "Read" &&
+            typeof filePath === "string" &&
+            Object.keys(toolInput).every((key) => key === "file_path")
+              ? yield* Effect.promise(() => PersonalAutoApprovals.workspaceRead(cwd, filePath))
+              : cwd !== undefined &&
+                  toolName === "Bash" &&
+                  typeof command === "string" &&
+                  PersonalAutoApprovals.isClaudeInspectionCommand(command) &&
+                  Object.keys(toolInput).every((key) => key === "command" || key === "description")
+                ? command
+                : undefined;
+          const rule: PersonalAutoApprovals.Approval | undefined =
+            cwd === undefined || action === undefined
+              ? undefined
+              : {
+                  provider: "claude",
+                  instance: adapterOptions.instanceId,
+                  project: context.input.appThread.projectId,
+                  cwd,
+                  action: toolName === "Read" ? "read" : "command",
+                  value: action,
+                };
+          if (
+            rule !== undefined &&
+            stateDir !== undefined &&
+            (yield* Effect.promise(() => PersonalAutoApprovals.has(stateDir, rule))) &&
+            !callbackOptions.signal.aborted
+          ) {
+            return {
+              behavior: "allow",
+              updatedInput: toolInput,
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
           const prompt =
             (typeof command === "string" && command.trim() !== "" ? command : undefined) ??
             callbackOptions.title ??
@@ -14347,6 +14404,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeRequestId,
             requestKind,
             prompt,
+            ...(rule === undefined ? {} : { options: PersonalAutoApprovals.options }),
             presentation: claudeApprovalPresentation({
               permissionMode: context.queryPolicy.permissionMode,
               prompt,
@@ -14398,9 +14456,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           if (!(yield* Deferred.isDone(decision))) yield* cancelWithdrawnRequest(artifacts);
 
+          if (resolvedDecision.decision === "acceptInAuto") {
+            if (rule === undefined || stateDir === undefined || callbackOptions.signal.aborted) {
+              return {
+                behavior: "deny",
+                message: "Approval is no longer available.",
+                toolUseID: callbackOptions.toolUseID,
+              } satisfies PermissionResult;
+            }
+            if (!(yield* Effect.promise(() => PersonalAutoApprovals.remember(stateDir, rule)))) {
+              yield* Effect.logWarning("Could not save an Auto approval; it was approved once.");
+            }
+          }
           return permissionResultFromDecision({
             toolName,
             ...resolvedDecision,
+            decision:
+              resolvedDecision.decision === "acceptInAuto" ? "accept" : resolvedDecision.decision,
             toolInput,
             toolUseID: callbackOptions.toolUseID,
             managedCeiling: context.input.runtimePolicy.maxRuntimeMode !== undefined,
@@ -17225,6 +17297,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       settings: { ...config, enabled, binaryPath },
       environment: claudeEnvironment,
       attachmentsDir: serverConfig.attachmentsDir,
+      personalAutoStateDir: serverConfig.stateDir,
       fileSystem,
       path,
       random,
